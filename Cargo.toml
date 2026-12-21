@@ -1,0 +1,6 @@
+[workspace]
+members = [
+    "monitor-core",
+    "monitor-gui",
+]
+resolver = "3"

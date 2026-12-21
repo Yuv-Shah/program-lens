@@ -1,0 +1,9 @@
+# Cargo build output
+/target/
+
+# Rust analyzer and compiler cache files
+**/*.rs.bk
+
+# Local environment and editor settings
+.env
+.vscode/
