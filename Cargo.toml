@@ -1,6 +1,7 @@
-[workspace]
-members = [
-    "monitor-core",
-    "monitor-gui",
-]
-resolver = "3"
+[package]
+name = "program_lens"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+sysinfo = "0.40.5"
