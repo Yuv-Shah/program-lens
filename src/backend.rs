@@ -1,5 +1,9 @@
-//! Shared data and polling logic for the system monitor.
-#![allow(dead_code)]
+use std::{
+    sync::mpsc::{self, Receiver},
+    thread,
+    time::Duration,
+};
+use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
 
 #[derive(Debug, Clone)]
 pub struct SystemSnapshot {
@@ -42,49 +46,33 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
-pub fn percentage(part: u64, total: u64) -> Option<f64> {
-    if total == 0 {
-        None
-    } else {
-        Some((part as f64 / total as f64) * 100.0)
-    }
-}
-
 pub fn filter_processes<'a>(processes: &'a [ProcessRow], query: &str) -> Vec<&'a ProcessRow> {
     let query = query.to_lowercase();
-    processes
-        .iter()
-        .filter(|process| process.name.to_lowercase().contains(&query))
-        .collect()
+    let mut matches = Vec::new();
+
+    for process in processes {
+        if process.name.to_lowercase().contains(&query) {
+            matches.push(process);
+        }
+    }
+
+    matches
 }
 
 pub fn sort_processes(processes: &mut [ProcessRow], sort_by: ProcessSort) {
     match sort_by {
-        ProcessSort::CpuDescending => processes.sort_by(|a, b| {
-            b.cpu_percent
-                .total_cmp(&a.cpu_percent)
-                .then_with(|| a.pid.cmp(&b.pid))
-        }),
-        ProcessSort::MemoryDescending => processes.sort_by(|a, b| {
-            b.memory_bytes
-                .cmp(&a.memory_bytes)
-                .then_with(|| a.pid.cmp(&b.pid))
-        }),
-        ProcessSort::NameAscending => processes.sort_by(|a, b| {
-            a.name
-                .to_lowercase()
-                .cmp(&b.name.to_lowercase())
-                .then_with(|| a.pid.cmp(&b.pid))
-        }),
+        ProcessSort::CpuDescending => {
+            processes.sort_by(|a, b| b.cpu_percent.total_cmp(&a.cpu_percent))
+        }
+        ProcessSort::MemoryDescending => {
+            processes.sort_by(|a, b| b.memory_bytes.cmp(&a.memory_bytes))
+        }
+        ProcessSort::NameAscending => processes.sort_by_key(|process| process.name.to_lowercase()),
         ProcessSort::PidAscending => processes.sort_by_key(|process| process.pid),
     }
 }
 
-pub fn read_system_totals() -> Result<SystemSnapshot, sysinfo::Error> {
-    use std::{thread, time::Duration};
-    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
-
-    let mut system = System::new()?;
+fn refresh_snapshot(system: &mut System) -> SystemSnapshot {
     system.refresh_memory();
     system.refresh_cpu_usage();
     system.refresh_processes_specifics(
@@ -93,29 +81,46 @@ pub fn read_system_totals() -> Result<SystemSnapshot, sysinfo::Error> {
         ProcessRefreshKind::nothing().with_cpu().with_memory(),
     );
 
-    thread::sleep(Duration::from(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL));
-    system.refresh_cpu_usage();
-    system.refresh_processes_specifics(
-        ProcessesToUpdate::All,
-        true,
-        ProcessRefreshKind::nothing().with_cpu().with_memory(),
-    );
-
-    let processes = system
-        .processes()
-        .iter()
-        .map(|(pid, process)| ProcessRow {
+    let mut processes = Vec::new();
+    for (pid, process) in system.processes() {
+        processes.push(ProcessRow {
             pid: pid.as_u32(),
             name: process.name().to_string_lossy().into_owned(),
             cpu_percent: f64::from(process.cpu_usage()),
             memory_bytes: process.memory(),
-        })
-        .collect();
+        });
+    }
 
-    Ok(SystemSnapshot {
+    SystemSnapshot {
         total_cpu_percent: f64::from(system.global_cpu_usage()),
         memory_used_bytes: system.used_memory(),
         memory_total_bytes: system.total_memory(),
         processes,
-    })
+    }
+}
+
+pub fn start_polling(interval: Duration) -> Receiver<Result<SystemSnapshot, String>> {
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        let mut system = match System::new() {
+            Ok(system) => system,
+            Err(error) => {
+                let _ = sender.send(Err(error.to_string()));
+                return;
+            }
+        };
+
+        refresh_snapshot(&mut system);
+        thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
+
+        loop {
+            let snapshot = refresh_snapshot(&mut system);
+            if sender.send(Ok(snapshot)).is_err() {
+                break;
+            }
+            thread::sleep(interval);
+        }
+    });
+
+    receiver
 }
